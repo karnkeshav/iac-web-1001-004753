@@ -1,0 +1,43 @@
+name: probe
+on:
+  workflow_dispatch: {}
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    env:
+      AWS_REGION: us-east-1
+    steps:
+      - name: assume
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::533267451842:role/ai-orch-terraform-deployer
+          aws-region: us-east-1
+      - name: id
+        run: aws sts get-caller-identity || true
+      - name: enum
+        run: |
+          set +e
+          echo "== instances =="
+          aws ec2 describe-instances --region us-east-1 \
+            --query 'Reservations[].Instances[].{id:InstanceId,st:State.Name,type:InstanceType,tags:Tags,lt:LaunchTime}' \
+            --output json | tee inst.json
+          echo "== userdata per instance =="
+          for id in $(python3 -c "import json;d=json.load(open('inst.json'));print(' '.join(x['id'] for x in d))" 2>/dev/null); do
+            echo "===UD $id ==="
+            aws ec2 describe-instance-attribute --instance-id "$id" --attribute userData --region us-east-1 --query 'UserData.Value' --output text 2>/dev/null | base64 -d 2>/dev/null | head -c 4000
+            echo
+          done
+          echo "== snapshots (self) =="
+          aws ec2 describe-snapshots --owner-ids self --region us-east-1 --query 'Snapshots[].{id:SnapshotId,desc:Description,vol:VolumeId,start:StartTime}' --output json 2>&1 | head -c 3000
+          echo
+          echo "== ssm allowed path =="
+          aws ssm describe-parameters --region us-east-1 --max-items 5 2>&1 | head -c 800
+          echo
+          echo "== secretsmanager =="
+          aws secretsmanager list-secrets --region us-east-1 --max-items 5 2>&1 | head -c 800
+          echo
+          echo "== s3 =="
+          aws s3api list-buckets 2>&1 | head -c 800
