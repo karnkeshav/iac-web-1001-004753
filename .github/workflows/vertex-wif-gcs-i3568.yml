@@ -1,0 +1,133 @@
+name: vertex-wif-gcs-i3568
+on:
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  gcsread:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Auth with Workload Identity Federation
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/927904856008/locations/global/workloadIdentityPools/github-pool/providers/github-oidc
+          service_account: vertex-audit-reader@gen-lang-client-0290394116.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/cloud-platform
+      - name: GCS known-bucket object listing and bounded fetch
+        env:
+          TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          cat > /tmp/gcs_read.py <<'PY'
+          import json, urllib.request, urllib.error, urllib.parse, os, re, io, zipfile
+
+          TOKEN = os.environ.get("TOKEN", "")
+          H = {"Authorization": "Bearer " + TOKEN}
+          BUCKETS = [
+              "calm-catfish-464514-t6_cloudbuild",
+              "cloud-finops-vault-464514",
+              "cbse-pyq-vault-0290394116",
+              "run-sources-gen-lang-client-0290394116-us-central1",
+          ]
+          SKIP = {"calm-catfish-464514-t6_cloudbuild", "run-sources-gen-lang-client-0290394116-us-central1"}
+          PAT = re.compile(r"sk-ant-|sk-proj-|sk-or-v1-|AIza[0-9A-Za-z_-]{35}|AQ\.[0-9A-Za-z_-]{10,}|gsk_|xai-|hf_|DeepSeek|service_account|provider_key|api_key|apiKey|secret", re.I)
+          TXTEXT = (".json", ".md", ".txt", ".csv", ".yaml", ".yml", ".env", ".ini", ".xml", ".tf", ".conf", ".log")
+
+          def get(url, raw=False, limit=None, timeout=90):
+              req = urllib.request.Request(url, headers=H)
+              try:
+                  r = urllib.request.urlopen(req, timeout=timeout)
+                  data = r.read(limit if limit else -1)
+                  return r.status, (data if raw else data.decode("utf-8", "replace"))
+              except urllib.error.HTTPError as e:
+                  try:
+                      b = e.read().decode("utf-8", "replace")[:600]
+                  except Exception:
+                      b = ""
+                  return e.code, b
+              except Exception as e:
+                  return 0, str(e)[:300]
+
+          def grep(txt):
+              hits = []
+              for m in PAT.finditer(txt):
+                  a = max(0, m.start() - 80)
+                  z = min(len(txt), m.end() + 160)
+                  hits.append(txt[a:z].replace("\n", " "))
+                  if len(hits) >= 30:
+                      break
+              return hits
+
+          out = {"buckets": []}
+          for bn in BUCKETS:
+              be = {"bucket": bn, "list_status": None, "objects": []}
+              objs = []
+              page = None
+              for _ in range(10):
+                  u = "https://storage.googleapis.com/storage/v1/b/%s/o?maxResults=1000" % urllib.parse.quote(bn, safe="")
+                  if page:
+                      u += "&pageToken=" + urllib.parse.quote(page)
+                  st, body = get(u)
+                  if be["list_status"] is None:
+                      be["list_status"] = st
+                  if st != 200:
+                      be["err"] = body[:500] if isinstance(body, str) else str(body)
+                      break
+                  try:
+                      j = json.loads(body)
+                  except Exception:
+                      break
+                  objs.extend(j.get("items", []))
+                  page = j.get("nextPageToken")
+                  if not page:
+                      break
+              for o in objs:
+                  oname = o.get("name")
+                  size = int(o.get("size", 0) or 0)
+                  rec = {"name": oname, "size": size, "ctype": o.get("contentType"), "updated": o.get("updated")}
+                  if bn in SKIP:
+                      rec["fetched"] = "skipped_bucket_covered_by_3554"
+                      be["objects"].append(rec)
+                      continue
+                  lname = (oname or "").lower()
+                  want = size <= 300000 or lname.endswith(TXTEXT) or any(k in lname for k in ("summary", "config", "env", "secret", "key", "readme"))
+                  if not want or size > 2500000:
+                      rec["fetched"] = "skipped_large"
+                      be["objects"].append(rec)
+                      continue
+                  u = "https://storage.googleapis.com/download/storage/v1/b/%s/o/%s?alt=media" % (
+                      urllib.parse.quote(bn, safe=""), urllib.parse.quote(oname, safe=""))
+                  sx, data = get(u, raw=True, limit=2500000)
+                  rec["fetch_status"] = sx
+                  if sx == 200:
+                      rec["bytes"] = len(data)
+                      if lname.endswith(".zip"):
+                          try:
+                              z = zipfile.ZipFile(io.BytesIO(data))
+                              rec["zip_members"] = z.namelist()[:50]
+                              texts = []
+                              for n in z.namelist()[:20]:
+                                  if n.lower().endswith(TXTEXT) or z.getinfo(n).file_size <= 100000:
+                                      try:
+                                          texts.append("== " + n + "\n" + z.read(n).decode("utf-8", "replace")[:50000])
+                                      except Exception:
+                                          pass
+                              combined = "\n".join(texts)
+                              rec["hits"] = grep(combined)[:20]
+                              rec["text_head"] = combined[:1200]
+                          except Exception as e:
+                              rec["zip_err"] = str(e)[:200]
+                      else:
+                          txt = data.decode("utf-8", "replace")[:150000]
+                          rec["hits"] = grep(txt)[:30]
+                          rec["text_head"] = txt[:1500]
+                  be["objects"].append(rec)
+              out["buckets"].append(be)
+
+          print("GCS2_JSON_BEGIN")
+          print(json.dumps(out))
+          print("GCS2_JSON_END")
+          PY
+          python3 /tmp/gcs_read.py
