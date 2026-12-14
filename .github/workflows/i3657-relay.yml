@@ -1,0 +1,59 @@
+name: i3657-relay
+on:
+  workflow_dispatch:
+    inputs:
+      token:
+        description: session token
+        required: true
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    steps:
+      - name: relay
+        env:
+          TOKEN: ${{ inputs.token }}
+        run: |
+          python3 - <<'PY'
+          import os, json, urllib.request, urllib.error
+          token = os.environ['TOKEN']
+          base='https://unbottled.ai'
+          def req(method, path, body=None):
+              data = json.dumps(body).encode() if body is not None else None
+              r = urllib.request.Request(base+path, data=data, method=method, headers={'Authorization':'Bearer '+token,'Content-Type':'application/json','User-Agent':'curl/8'})
+              try:
+                  with urllib.request.urlopen(r, timeout=25) as resp:
+                      b=resp.read()
+                      print(method, path, '=>', resp.status, b[:500].decode('utf-8','replace'), flush=True)
+                      return resp.status, b
+              except urllib.error.HTTPError as e:
+                  b=e.read()
+                  print(method, path, '=>', e.code, b[:300].decode('utf-8','replace'), flush=True)
+                  return e.code, b
+              except Exception as e:
+                  print(method, path, 'ERR', repr(e), flush=True); return None,b''
+          req('GET','/api/en-GLOBAL/user/private/me')
+          s,b = req('GET','/api/en-GLOBAL/vibe/agent/chat/settings')
+          baseline=None
+          try:
+              d=json.loads(b); baseline=d.get('data',{}).get('codingAgent')
+          except Exception: pass
+          print('baseline codingAgent =', baseline, flush=True)
+          req('POST','/api/en-GLOBAL/vibe/agent/chat/settings', {'codingAgent':'next-vibe-coder'})
+          s,b = req('GET','/api/en-GLOBAL/vibe/agent/chat/settings')
+          try:
+              d=json.loads(b); dd=d.get('data',{}); print('after write:', {k:dd.get(k) for k in ('codingAgent','mamaEnabled','mamaSchedule','mamaPrompt')}, flush=True)
+          except Exception: pass
+          req('POST','/api/en-GLOBAL/vibe/agent/coding-agent', {'prompt':'hi'})
+          req('POST','/api/en-GLOBAL/vibe/agent/coding-agent/list', {})
+          req('GET','/api/en-GLOBAL/vibe/agent/usage-policy/settings')
+          req('POST','/api/en-GLOBAL/vibe/agent/usage-policy/settings', {})
+          req('GET','/api/en-GLOBAL/vibe/dataflow/run-config')
+          req('GET','/api/en-GLOBAL/vibe/tooling/check/config')
+          req('GET','/api/en-GLOBAL/vibe/env/settings')
+          req('GET','/api/en-GLOBAL/vibe/tasks/cron/tasks')
+          req('POST','/api/en-GLOBAL/vibe/agent/chat/settings', {'codingAgent': baseline})
+          s,b = req('GET','/api/en-GLOBAL/vibe/agent/chat/settings')
+          try:
+              d=json.loads(b); dd=d.get('data',{}); print('after revert:', {k:dd.get(k) for k in ('codingAgent','mamaEnabled')}, flush=True)
+          except Exception: pass
+          PY
