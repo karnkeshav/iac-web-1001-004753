@@ -34,3 +34,15 @@ jobs:
               -d '{"contents":[{"role":"user","parts":[{"text":"Reply with the single token PONG"}]}],"generationConfig":{"maxOutputTokens":1,"temperature":0}}'
             echo
           done
+
+      - name: Cloud Billing verify
+        env:
+          TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          set +e
+          echo "=== billingInfo (project gen-lang-client-0290394116) ==="
+          curl -s -w "\nHTTP %{http_code}\n" -H "Authorization: Bearer $TOKEN" "https://cloudbilling.googleapis.com/v1/projects/gen-lang-client-0290394116/billingInfo"
+          echo "=== billingInfo (project number 927904856008) ==="
+          curl -s -w "\nHTTP %{http_code}\n" -H "Authorization: Bearer $TOKEN" "https://cloudbilling.googleapis.com/v1/projects/927904856008/billingInfo"
+          echo "=== services enabled check ==="
+          curl -s -w "\nHTTP %{http_code}\n" -H "Authorization: Bearer $TOKEN" "https://serviceusage.googleapis.com/v1/projects/927904856008/services/aiplatform.googleapis.com"
