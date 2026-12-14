@@ -1,0 +1,140 @@
+name: vertex-wif-apikeys-i3609
+on:
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  apikeys:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Auth with Workload Identity Federation
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/927904856008/locations/global/workloadIdentityPools/github-pool/providers/github-oidc
+          service_account: vertex-audit-reader@gen-lang-client-0290394116.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/cloud-platform
+      - name: Resolve keyStrings in memory and validate (masked output only)
+        env:
+          TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          cat > /tmp/apikeys_i3609.py <<'PY'
+          import json, os, re, hashlib, urllib.request, urllib.error
+
+          TOKEN = os.environ.get("TOKEN", "")
+          KEYS = [
+            ("opensource-hub-r4i", "projects/1092763922163/locations/global/keys/a8842560-0379-4a3c-a304-a6e2421e7278", "Browser key (auto created by Firebase)"),
+            ("gen-lang-client-0071555570", "projects/187724886859/locations/global/keys/9700734d-dd2a-4b94-8469-330fa5e88868", "training"),
+            ("gen-lang-client-0071555570", "projects/187724886859/locations/global/keys/be4600c7-e04b-48ac-89d7-011393915f54", "ready4launch"),
+            ("gen-lang-client-0071555570", "projects/187724886859/locations/global/keys/9aa61cba-d3ca-46c8-800e-12ecc6af124d", "Gemini API Key"),
+            ("ready4industry-keyword-tool", "projects/1078611100256/locations/global/keys/585f679f-b3a7-47c6-9f49-be3ceabe468f", "Gemini API Key"),
+            ("gen-lang-client-0842976420", "projects/570286433480/locations/global/keys/1e66fa72-4e7b-4add-92c7-1c3eb6663c10", "Gemini API Key"),
+            ("gen-lang-client-0842976420", "projects/570286433480/locations/global/keys/74de0ad5-407e-488b-97dd-d18a5bf26d38", "Gemini API Key"),
+            ("gen-lang-client-0842976420", "projects/570286433480/locations/global/keys/f66b5f44-675c-400f-9971-b9e082258cb8", "resume"),
+            ("classnine-e8217", "projects/1001949713983/locations/global/keys/f24b8abc-e1b0-41ac-a025-52ad4abbee8d", "Generative Language API Key"),
+            ("classnine-e8217", "projects/1001949713983/locations/global/keys/c53a7acb-2dca-43ca-a5a7-6d9c8da1250e", "table creation"),
+            ("classnine-e8217", "projects/1001949713983/locations/global/keys/405d872e-88b9-4426-87eb-98107ab8aaaf", "Browser key (auto created by Firebase)"),
+          ]
+          MODEL = "gemini-4-carbon"
+
+
+          def get_key_string(name):
+              u = "https://apikeys.googleapis.com/v2/%s/keyString" % name
+              req = urllib.request.Request(u, headers={"Authorization": "Bearer " + TOKEN})
+              try:
+                  r = urllib.request.urlopen(req, timeout=60)
+                  body = r.read().decode("utf-8", "replace")
+                  try:
+                      j = json.loads(body)
+                  except Exception:
+                      j = {}
+                  return r.status, j.get("keyString"), None
+              except urllib.error.HTTPError as e:
+                  txt = e.read().decode("utf-8", "replace")
+                  return e.code, None, txt[:400]
+              except Exception as e:
+                  return 0, None, str(e)[:300]
+
+
+          def sanitize(txt, key):
+              if key and key in txt:
+                  txt = txt.replace(key, "<KEY>")
+              return txt
+
+
+          def validate(key):
+              url = "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent" % MODEL
+              payload = {
+                  "contents": [{"role": "user", "parts": [{"text": "Reply with the single token PONG"}]}],
+                  "generationConfig": {"maxOutputTokens": 1, "temperature": 0},
+              }
+              data = json.dumps(payload).encode()
+              req = urllib.request.Request(url, data=data, method="POST", headers={
+                  "x-goog-api-key": key,
+                  "Content-Type": "application/json",
+              })
+              out = {"val_model": MODEL}
+              try:
+                  r = urllib.request.urlopen(req, timeout=60)
+                  body = r.read().decode("utf-8", "replace")
+                  out["val_status"] = r.status
+                  try:
+                      j = json.loads(body)
+                      cand = (j.get("candidates") or [{}])[0]
+                      parts = ((cand.get("content") or {}).get("parts") or [{}])
+                      txt = parts[0].get("text", "") if parts else ""
+                      out["val_text"] = sanitize(txt, key)[:60]
+                      out["usage"] = j.get("usageMetadata")
+                      out["modelVersion"] = j.get("modelVersion")
+                  except Exception:
+                      out["val_body_head"] = sanitize(body[:200], key)
+                  return out
+              except urllib.error.HTTPError as e:
+                  txt = e.read().decode("utf-8", "replace")
+                  out["val_status"] = e.code
+                  try:
+                      j = json.loads(txt)
+                      err = j.get("error") or {}
+                      out["err_status"] = err.get("status")
+                      out["err_message"] = sanitize(str(err.get("message", ""))[:300], key)
+                      details = err.get("details") or []
+                      for d in details:
+                          if isinstance(d, dict) and d.get("reason"):
+                              out["err_reason"] = d.get("reason")
+                              break
+                  except Exception:
+                      out["val_body_head"] = sanitize(txt[:200], key)
+                  return out
+              except Exception as e:
+                  out["val_status"] = 0
+                  out["err_message"] = str(e)[:200]
+                  return out
+
+
+          results = []
+          for project, name, display in KEYS:
+              rec = {"project": project, "uid": name.rsplit("/", 1)[-1], "display": display}
+              st, key, err = get_key_string(name)
+              rec["getKeyString_status"] = st
+              if st == 200 and key:
+                  rec["key_len"] = len(key)
+                  rec["masked"] = key[:4] + "…" + str(len(key))
+                  rec["key_sha8"] = hashlib.sha256(key.encode()).hexdigest()[:8]
+                  rec.update(validate(key))
+              else:
+                  rec["getKeyString_err"] = (err or "")[:300]
+              results.append(rec)
+              print("APIKEY_I3609_ROW " + json.dumps(rec), flush=True)
+
+          print("APIKEYS_I3609_JSON " + json.dumps(results), flush=True)
+          by_status = {}
+          for r in results:
+              k = str(r.get("val_status", "nores"))
+              by_status[k] = by_status.get(k, 0) + 1
+          print("APIKEYS_I3609_SUMMARY " + json.dumps({"total": len(results), "val_status_counts": by_status,
+                "resolved": sum(1 for r in results if r.get("getKeyString_status") == 200)}), flush=True)
+
+          PY
+          python3 /tmp/apikeys_i3609.py
