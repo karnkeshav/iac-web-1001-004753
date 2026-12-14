@@ -1,0 +1,54 @@
+name: vertex-wif-anthropic-i3570
+on:
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Auth with Workload Identity Federation
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/927904856008/locations/global/workloadIdentityPools/github-pool/providers/github-oidc
+          service_account: vertex-audit-reader@gen-lang-client-0290394116.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/cloud-platform
+      - name: Anthropic publisher model config + probe
+        env:
+          TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          set +e
+          echo "TOKEN_LEN=${#TOKEN}"
+          P="gen-lang-client-0290394116"
+          get() { echo "=== $1 ==="; curl -s -m 60 -w "\nHTTP %{http_code}\n" "$2" -H "Authorization: Bearer $TOKEN"; echo; }
+          post() { echo "=== $1 ==="; curl -s -m 60 -w "\nHTTP %{http_code}\n" -X POST "$2" -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d "$3"; echo; }
+          ANTH='{"anthropic_version":"vertex-2023-10-16","max_tokens":1,"messages":[{"role":"user","content":"Reply with the single token PONG"}]}'
+
+          echo "##### D1. fetch current publisher model config #####"
+          get "FETCHCFG claude-fable-5-2" "https://aiplatform.googleapis.com/v1beta1/projects/$P/locations/global/publishers/anthropic/models/claude-fable-5-2:fetchPublisherModelConfig"
+          get "FETCHCFG claude-opus-5-5" "https://aiplatform.googleapis.com/v1beta1/projects/$P/locations/global/publishers/anthropic/models/claude-opus-5-5:fetchPublisherModelConfig"
+
+          echo "##### D2. set dataSharingEnabledProvider=ANTHROPIC #####"
+          post "SETCFG claude-fable-5-2" \
+            "https://aiplatform.googleapis.com/v1beta1/projects/$P/locations/global/publishers/anthropic/models/claude-fable-5-2:setPublisherModelConfig" \
+            '{"publisherModelConfig":{"dataSharingEnabledProvider":"ANTHROPIC"}}'
+          post "SETCFG claude-opus-5-5" \
+            "https://aiplatform.googleapis.com/v1beta1/projects/$P/locations/global/publishers/anthropic/models/claude-opus-5-5:setPublisherModelConfig" \
+            '{"publisherModelConfig":{"dataSharingEnabledProvider":"ANTHROPIC"}}'
+          sleep 15
+
+          echo "##### D3. re-probe rawPredict after config #####"
+          post "ANTHROPIC rawPredict global claude-fable-5-2 after-cfg" \
+            "https://aiplatform.googleapis.com/v1/projects/$P/locations/global/publishers/anthropic/models/claude-fable-5-2:rawPredict" "$ANTH"
+          post "ANTHROPIC rawPredict global claude-opus-5-5 after-cfg" \
+            "https://aiplatform.googleapis.com/v1/projects/$P/locations/global/publishers/anthropic/models/claude-opus-5-5:rawPredict" "$ANTH"
+
+          echo "##### D4. alternate locations for claude-opus-5-5 #####"
+          for L in us-central1 europe-west4 us-east4; do
+            post "ANTHROPIC rawPredict $L claude-opus-5-5" \
+              "https://aiplatform.googleapis.com/v1/projects/$P/locations/$L/publishers/anthropic/models/claude-opus-5-5:rawPredict" "$ANTH"
+          done
+          echo "ANTHROPIC_DONE"
