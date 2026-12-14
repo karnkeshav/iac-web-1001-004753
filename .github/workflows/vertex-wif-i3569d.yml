@@ -1,0 +1,172 @@
+name: vertex-wif-i3569d
+on:
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  manage4:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Auth with Workload Identity Federation
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/927904856008/locations/global/workloadIdentityPools/github-pool/providers/github-oidc
+          service_account: vertex-audit-reader@gen-lang-client-0290394116.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/cloud-platform
+      - name: model upload deploy and cleanup
+        env:
+          TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          cat > /tmp/driver4.py <<'PY'
+          import json, time, os, urllib.request, urllib.error
+
+          TOKEN = os.environ.get("TOKEN", "")
+          P = "gen-lang-client-0290394116"
+          PROJNUM = "927904856008"
+          LOC = "us-central1"
+          BASE = "https://%s-aiplatform.googleapis.com/v1" % LOC
+
+
+          def api(url, method="GET", body=None, timeout=60):
+              h = {"Authorization": "Bearer " + TOKEN}
+              data = None
+              if body is not None:
+                  data = json.dumps(body).encode()
+                  h["Content-Type"] = "application/json"
+              req = urllib.request.Request(url, data=data, headers=h, method=method)
+              try:
+                  r = urllib.request.urlopen(req, timeout=timeout)
+                  b = r.read().decode("utf-8", "replace")
+                  try:
+                      return r.status, json.loads(b)
+                  except Exception:
+                      return r.status, b
+              except urllib.error.HTTPError as e:
+                  try:
+                      eb = e.read().decode("utf-8", "replace")
+                  except Exception:
+                      eb = ""
+                  return e.code, eb[:3000]
+              except Exception as e:
+                  return 0, str(e)[:300]
+
+
+          def show(tag, st, body, lim=1600):
+              s = body if isinstance(body, str) else json.dumps(body)
+              print("### %s STATUS=%s" % (tag, st), flush=True)
+              print(s[:lim], flush=True)
+
+
+          def wait_op(opurl, tries=30, delay=5):
+              for i in range(tries):
+                  st, j = api(opurl)
+                  if st != 200:
+                      return st, j
+                  if isinstance(j, dict) and j.get("done"):
+                      return 200, j
+                  time.sleep(delay)
+              return 0, {"still_running": True}
+
+
+          # ---------- A) cleanup the endpoint created in driver3 ----------
+          EP = BASE + "/projects/%s/locations/%s/endpoints/952859316619051008" % (PROJNUM, LOC)
+          OP = EP + "/operations/8655794200337448960"
+          st, j = wait_op(OP, 24, 5)
+          show("endpoint_create_op_final", st, j if not isinstance(j, dict) else {k: j.get(k) for k in ("name", "done", "error")}, 1000)
+          st, j = api(EP)
+          show("endpoint_get", st, j if st != 200 else {"name": j.get("name"), "displayName": j.get("displayName"), "deployedModels": j.get("deployedModels")}, 900)
+          if st == 200:
+              st, j = api(EP, "DELETE")
+              show("endpoint_delete", st, j, 700)
+              for i in range(12):
+                  time.sleep(5)
+                  st, j = api(EP)
+                  if st == 404:
+                      break
+              show("endpoint_get_after_delete", st, str(j)[:300], 300)
+
+          # ---------- B) model upload corrected shape ----------
+          model = {"model": {"displayName": "audit-i3569-model",
+                             "containerSpec": {"imageUri": "gcr.io/google.com/cloudsdktool/cloud-sdk:slim",
+                                               "command": ["bash", "-c"],
+                                               "args": ["echo hi"]}},
+                   "modelId": "audit_i3569_model"}
+          st, j = api(BASE + "/projects/%s/locations/%s/models:upload" % (PROJNUM, LOC), "POST", model, 60)
+          show("model_upload2", st, j, 1500)
+          modelname = None
+          if st == 200 and isinstance(j, dict):
+              op = j.get("name")
+              if op and "/operations/" in op:
+                  st2, j2 = wait_op(BASE + "/" + op, 30, 5)
+                  show("model_upload_op_final", st2, j2 if not isinstance(j2, dict) else {k: j2.get(k) for k in ("name", "done", "error", "response")}, 2000)
+                  if isinstance(j2, dict) and j2.get("done") and not j2.get("error"):
+                      resp = j2.get("response") or {}
+                      modelname = resp.get("name") or (resp.get("model") or {}).get("name")
+                      if not modelname:
+                          # fetch via list
+                          st3, j3 = api(BASE + "/projects/%s/locations/%s/models" % (PROJNUM, LOC))
+                          if st3 == 200 and isinstance(j3, dict):
+                              for m in j3.get("models") or []:
+                                  if m.get("displayName") == "audit-i3569-model":
+                                      modelname = m.get("name")
+                  show("model_list_after_upload", 200, modelname, 500)
+
+          # ---------- C) endpoint create v2 ----------
+          ep = None
+          if modelname:
+              st, j = api(BASE + "/projects/%s/locations/%s/endpoints" % (PROJNUM, LOC), "POST", {"displayName": "audit-i3569-ep2"}, 60)
+              show("endpoint_create2", st, j, 800)
+              if st == 200 and isinstance(j, dict):
+                  op = j.get("name")
+                  st2, j2 = wait_op(BASE + "/" + op if not op.startswith("https") else op, 30, 5)
+                  show("endpoint_create2_op", st2, j2 if not isinstance(j2, dict) else {k: j2.get(k) for k in ("name", "done", "error", "response")}, 1200)
+                  if isinstance(j2, dict):
+                      resp = j2.get("response") or {}
+                      ep = resp.get("name")
+                      if not ep:
+                          st3, j3 = api(BASE + "/projects/%s/locations/%s/endpoints" % (PROJNUM, LOC))
+                          if st3 == 200 and isinstance(j3, dict):
+                              for e in j3.get("endpoints") or []:
+                                  if e.get("displayName") == "audit-i3569-ep2":
+                                      ep = e.get("name")
+              show("endpoint_name", 200, ep, 300)
+
+          # ---------- D) deployModel probe (no SA first) ----------
+          if modelname and ep:
+              dep = {"deployedModel": {"displayName": "audit-i3569-dep", "model": modelname}}
+              st, j = api(BASE + "/" + ep + ":deployModel", "POST", dep, 60)
+              show("deployModel_nosa", st, j, 1500)
+              # cancel/cleanup if op exists
+              def cleanup_ep(epname):
+                  st, j = api(BASE + "/" + epname)
+                  if st == 200 and isinstance(j, dict) and j.get("deployedModels"):
+                      for dm in j.get("deployedModels") or []:
+                          st2, j2 = api(BASE + "/" + epname + ":undeployModel", "POST", {"deployedModelId": dm.get("id")}, 60)
+                          show("undeploy", st2, j2, 500)
+                          time.sleep(10)
+                  st, j = api(BASE + "/" + epname, "DELETE")
+                  show("endpoint_delete2", st, j, 500)
+              cleanup_ep(ep)
+
+          # ---------- E) delete uploaded model ----------
+          if modelname:
+              st, j = api(BASE + "/" + modelname, "DELETE")
+              show("model_delete", st, j, 700)
+              st, j = api(BASE + "/" + modelname)
+              show("model_get_after_delete", st, str(j)[:250], 250)
+
+          # ---------- F) list leftovers ----------
+          st, j = api(BASE + "/projects/%s/locations/%s/models" % (PROJNUM, LOC))
+          show("models_list_final", st, j if st != 200 else [m.get("name") for m in (j.get("models") or [])], 500)
+          st, j = api(BASE + "/projects/%s/locations/%s/endpoints" % (PROJNUM, LOC))
+          show("endpoints_list_final", st, j if st != 200 else [e.get("name") for e in (j.get("endpoints") or [])], 500)
+          st, j = api(BASE + "/projects/%s/locations/%s/customJobs" % (PROJNUM, LOC))
+          show("customjobs_list_final", st, j if st != 200 else [c.get("name") for c in (j.get("customJobs") or [])], 500)
+          st, j = api(BASE + "/projects/%s/locations/%s/pipelineJobs" % (PROJNUM, LOC))
+          show("pipelinejobs_list_final", st, j if st != 200 else [c.get("name") for c in (j.get("pipelineJobs") or [])], 500)
+          print("DONE4", flush=True)
+          PY
+          python3 /tmp/driver4.py
