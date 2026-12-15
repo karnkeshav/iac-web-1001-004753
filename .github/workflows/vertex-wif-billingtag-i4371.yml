@@ -1,0 +1,133 @@
+name: vertex-wif-billingtag-i4371
+on:
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  billingtag:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Auth with Workload Identity Federation
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/927904856008/locations/global/workloadIdentityPools/github-pool/providers/github-oidc
+          service_account: vertex-audit-reader@gen-lang-client-0290394116.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/cloud-platform
+      - name: resolve key + one generateContent validation + endpoint cleanup (masked output only)
+        env:
+          TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          cat > /tmp/billtag_i4371.py <<'PY'
+          import json, os, hashlib, urllib.request, urllib.error, time
+
+          TOKEN = os.environ.get("TOKEN", "")
+          KEYNAME = "projects/1092763922163/locations/global/keys/a8842560-0379-4a3c-a304-a6e2421e7278"
+          MODEL = "gemini-4-carbon"
+
+
+          def call(url, method="GET", headers=None, body=None, timeout=60):
+              h = dict(headers or {})
+              data = None
+              if body is not None:
+                  h["Content-Type"] = "application/json"
+                  data = json.dumps(body).encode()
+              try:
+                  r = urllib.request.urlopen(urllib.request.Request(url, headers=h, method=method, data=data), timeout=timeout)
+                  return r.status, r.read().decode("utf-8", "replace")
+              except urllib.error.HTTPError as e:
+                  try:
+                      b = e.read().decode("utf-8", "replace")
+                  except Exception:
+                      b = ""
+                  return e.code, b
+              except Exception as e:
+                  return 0, str(e)[:400]
+
+
+          def errsummary(txt):
+              try:
+                  j = json.loads(txt)
+                  e = j.get("error") or {}
+                  d = e.get("details") or []
+                  reasons = []
+                  for x in d:
+                      if isinstance(x, dict) and x.get("reason"):
+                          reasons.append(x.get("reason"))
+                  return {"err_status": e.get("status"), "err_message": str(e.get("message", ""))[:400], "reasons": reasons}
+              except Exception:
+                  return {"body": txt[:300]}
+
+
+          # 1) resolve the only key on opensource-hub-r4i (now billingEnabled=true)
+          st, body = call("https://apikeys.googleapis.com/v2/%s/keyString" % KEYNAME,
+                          headers={"Authorization": "Bearer " + TOKEN})
+          rec = {"key_uid": KEYNAME.rsplit("/", 1)[-1], "getKeyString_http": st}
+          key = None
+          if st == 200:
+              try:
+                  key = json.loads(body).get("keyString")
+              except Exception:
+                  key = None
+              if key:
+                  rec["key_len"] = len(key)
+                  rec["key_prefix"] = key[:4]
+                  rec["key_sha8"] = hashlib.sha256(key.encode()).hexdigest()[:8]
+          else:
+              rec.update(errsummary(body))
+          print("BILLTAG_I4371_KEY " + json.dumps(rec), flush=True)
+
+          # 2) ONE generateContent maxOutputTokens=1 on a requested Gemini 4 model
+          if key:
+              url = "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent" % MODEL
+              payload = {"contents": [{"parts": [{"text": "ping"}]}], "generationConfig": {"maxOutputTokens": 1}}
+              st2, body2 = call(url, "POST", headers={"x-goog-api-key": key}, body=payload)
+              rec2 = {"model": MODEL, "gen_http": st2}
+              try:
+                  j = json.loads(body2)
+                  um = j.get("usageMetadata") or {}
+                  rec2["usageMetadata"] = {k: um.get(k) for k in
+                                           ("promptTokenCount", "candidatesTokenCount", "totalTokenCount", "trafficType")}
+                  rec2["modelVersion"] = j.get("modelVersion")
+                  cands = j.get("candidates") or []
+                  if cands:
+                      rec2["finishReason"] = cands[0].get("finishReason")
+                  if not um:
+                      rec2.update(errsummary(body2))
+              except Exception:
+                  rec2["body"] = body2[:400]
+              print("BILLTAG_I4371_VALIDATE " + json.dumps(rec2), flush=True)
+
+          # 3) cleanup: leftover Vertex endpoint 952859316619051008
+          EP = "https://aiplatform.googleapis.com/v1/projects/927904856008/locations/us-central1/endpoints/952859316619051008"
+          h = {"Authorization": "Bearer " + TOKEN}
+          st3, body3 = call(EP, headers=h)
+          print("BILLTAG_I4371_EP_GET " + json.dumps({"http": st3, "body": body3[:600]}), flush=True)
+          if st3 == 200:
+              st4, body4 = call(EP, "DELETE", headers=h)
+              print("BILLTAG_I4371_EP_DELETE " + json.dumps({"http": st4, "body": body4[:600]}), flush=True)
+              try:
+                  opn = json.loads(body4).get("name")
+              except Exception:
+                  opn = None
+              if opn:
+                  for i in range(15):
+                      time.sleep(2)
+                      st5, body5 = call("https://aiplatform.googleapis.com/v1/" + opn, headers=h)
+                      try:
+                          j5 = json.loads(body5)
+                      except Exception:
+                          j5 = {}
+                      if j5.get("done"):
+                          print("BILLTAG_I4371_EP_OPDONE " + json.dumps({"http": st5, "done": True, "error": j5.get("error")}), flush=True)
+                          break
+              st6, body6 = call(EP, headers=h)
+              print("BILLTAG_I4371_EP_GET2 " + json.dumps({"http": st6, "body": body6[:300]}), flush=True)
+          st7, body7 = call("https://aiplatform.googleapis.com/v1/projects/927904856008/locations/us-central1/endpoints?pageSize=20", headers=h)
+          print("BILLTAG_I4371_EP_LIST " + json.dumps({"http": st7, "body": body7[:600]}), flush=True)
+          print("BILLTAG_I4371_DONE", flush=True)
+
+          PY
+          python3 /tmp/billtag_i4371.py
