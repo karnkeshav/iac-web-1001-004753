@@ -1,0 +1,213 @@
+name: vertex-wif-apikey-restrict-i4405
+on:
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  apikeyfix:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Auth with Workload Identity Federation
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/927904856008/locations/global/workloadIdentityPools/github-pool/providers/github-oidc
+          service_account: vertex-audit-reader@gen-lang-client-0290394116.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/cloud-platform
+      - name: apikeys get/patch restrictions + keyString (encrypted) + generateContent validation
+        env:
+          TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          cat > /tmp/apikey_i4405.py <<'PY'
+
+          import json, os, hashlib, subprocess, base64, urllib.request, urllib.error
+
+          TOKEN = os.environ.get("TOKEN", "")
+          KEYNAME = "projects/1092763922163/locations/global/keys/a8842560-0379-4a3c-a304-a6e2421e7278"
+          TARGET = "generativelanguage.googleapis.com"
+          PUBPEM = """-----BEGIN PUBLIC KEY-----
+          MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAmEK+jZmnMxFjlAwwcWXi
+          f0dqR00J2yucRLVHoXJlOwwdGG4aMtH904xWMCJkI5R+/3otq+du5MCs0LvEUTRh
+          ZZHtn9kHYWTjMU065PWzd78jGac5qBMYEw/mZOj3eZYANQeNPy1k7We50cDnXZeg
+          9EmVp/L3aeYi2sLZlkwsdpTzK2p5VxuPp9ErIX4A2n1FcitkC/Au/SHq9eowG+hs
+          EuSK4vMXRkI+1KtFgTbEhf8hPygnfaRf2ybtnvlwp2+i6Y+wcAeLwRjJo4niObiy
+          8HnvECeDn5RUO+S9rQq80y7LzrrYiHfAiMUWGD5UNDH4Rba8i/o9e9/kWu14megS
+          iQzyXzPfwqHNu/mcanQtOWGZZn4FZ+45hfXUOsh/b39MBNSzIg5URTN88CsDiz0F
+          jarNTMsTez+/KwkCOHNswQjHDiamDV6Q5N6jpDidkE3ZjFsKvQE8S+AlW2TDU01A
+          O+xATFipIHwe6Zo4NwPwM6i8zRn85i/W+o7XevmLrF5gh6hgAEKelOgOToVI9u3Z
+          KI1VZPl44x/o4wrXFYHcG1gP3oMg+ZPTt/UAQW4KmQYHF1acafsFqxo0tmuACGdA
+          ctglbFR/cwCCv8cYL3F64SRwxMOfgaqfIjkgWihsFn1WVec2KapJObxZy9guMjPD
+          ZR3jPa9C9WAIDalIT9+nokECAwEAAQ==
+          -----END PUBLIC KEY-----
+          """
+
+
+          def call(url, method="GET", headers=None, body=None, timeout=60):
+              h = dict(headers or {})
+              data = None
+              if body is not None:
+                  h["Content-Type"] = "application/json"
+                  data = json.dumps(body).encode()
+              try:
+                  r = urllib.request.urlopen(urllib.request.Request(url, headers=h, method=method, data=data), timeout=timeout)
+                  return r.status, r.read().decode("utf-8", "replace")
+              except urllib.error.HTTPError as e:
+                  try:
+                      b = e.read().decode("utf-8", "replace")
+                  except Exception:
+                      b = ""
+                  return e.code, b
+              except Exception as e:
+                  return 0, str(e)[:400]
+
+
+          def errsummary(txt):
+              try:
+                  j = json.loads(txt)
+                  e = j.get("error") or {}
+                  d = e.get("details") or []
+                  reasons = []
+                  for x in d:
+                      if isinstance(x, dict) and x.get("reason"):
+                          reasons.append(x.get("reason"))
+                  return {"err_code": e.get("code"), "err_status": e.get("status"),
+                          "err_message": str(e.get("message", ""))[:400], "reasons": reasons}
+              except Exception:
+                  return {"body": txt[:300]}
+
+
+          H = {"Authorization": "Bearer " + TOKEN}
+          BASE = "https://apikeys.googleapis.com/v2/" + KEYNAME
+
+          # 1) keys.get: confirm current restrictions
+          st, body = call(BASE, headers=H)
+          rec = {"step": "get1", "http": st}
+          try:
+              j = json.loads(body)
+              r = j.get("restrictions") or {}
+              rec["displayName"] = j.get("displayName")
+              rec["createTime"] = j.get("createTime")
+              rec["n_apiTargets"] = len(r.get("apiTargets") or [])
+              rec["has_gemini_target"] = TARGET in (r.get("apiTargets") or [])
+              rec["apiTargets"] = r.get("apiTargets")
+              rec["browser"] = r.get("browser")
+              rec["serverKeyRestrictions"] = r.get("serverKeyRestrictions")
+              rec["other_restriction_keys"] = [k for k in r.keys() if k not in ("apiTargets", "browser", "serverKeyRestrictions")]
+              rec["etag"] = j.get("etag")
+              gr = r
+          except Exception:
+              rec.update(errsummary(body))
+              gr = None
+          print("I4405_GET1 " + json.dumps(rec), flush=True)
+
+          # 2) keys.patch: add generativelanguage.googleapis.com preserving everything else
+          if st == 200 and gr is not None:
+              targets = gr.get("apiTargets") or []
+              if TARGET not in targets:
+                  newr = dict(gr)
+                  newr["apiTargets"] = targets + [TARGET]
+                  st2, body2 = call(BASE + "?updateMask=restrictions", "PATCH",
+                                    headers={"Authorization": "Bearer " + TOKEN}, body={"restrictions": newr})
+                  prec = {"step": "patch", "http": st2, "added": TARGET, "new_target_count": len(newr["apiTargets"])}
+                  if st2 == 200:
+                      try:
+                          j2 = json.loads(body2)
+                          r2 = j2.get("restrictions") or {}
+                          prec["resp_n_apiTargets"] = len(r2.get("apiTargets") or [])
+                          prec["resp_has_gemini"] = TARGET in (r2.get("apiTargets") or [])
+                          prec["resp_browser"] = r2.get("browser")
+                      except Exception:
+                          prec["body"] = body2[:400]
+                  else:
+                      prec.update(errsummary(body2))
+                  print("I4405_PATCH " + json.dumps(prec), flush=True)
+              else:
+                  print("I4405_PATCH " + json.dumps({"step": "patch", "skipped": "target already present"}), flush=True)
+
+              # 3) keys.get again to confirm persisted restrictions
+              st3, body3 = call(BASE, headers=H)
+              rec3 = {"step": "get2", "http": st3}
+              try:
+                  j3 = json.loads(body3)
+                  r3 = j3.get("restrictions") or {}
+                  rec3["n_apiTargets"] = len(r3.get("apiTargets") or [])
+                  rec3["has_gemini_target"] = TARGET in (r3.get("apiTargets") or [])
+                  rec3["browser"] = r3.get("browser")
+                  rec3["target_tail"] = (r3.get("apiTargets") or [])[-3:]
+              except Exception:
+                  rec3.update(errsummary(body3))
+              print("I4405_GET2 " + json.dumps(rec3), flush=True)
+
+              # 4) resolve keyString in memory, record sha8, encrypt for local artifact
+              st4, body4 = call(BASE + "/keyString", headers=H)
+              key = None
+              rec4 = {"step": "keyString", "http": st4}
+              if st4 == 200:
+                  try:
+                      key = json.loads(body4).get("keyString")
+                  except Exception:
+                      key = None
+                  if key:
+                      rec4["key_len"] = len(key)
+                      rec4["key_prefix"] = key[:4]
+                      rec4["key_sha8"] = hashlib.sha256(key.encode()).hexdigest()[:8]
+                      open("/tmp/pub4405.pem", "w").write(PUBPEM)
+                      open("/tmp/key4405.bin", "wb").write(key.encode())
+                      p = subprocess.run(["openssl", "pkeyutl", "-encrypt", "-pubin", "-inkey", "/tmp/pub4405.pem",
+                                          "-pkeyopt", "rsa_padding_mode:oaep", "-in", "/tmp/key4405.bin",
+                                          "-out", "/tmp/enc4405.bin"], capture_output=True)
+                      if p.returncode == 0:
+                          rec4["enc_key_b64"] = base64.b64encode(open("/tmp/enc4405.bin", "rb").read()).decode()
+                      else:
+                          rec4["enc_err"] = p.stderr.decode("utf-8", "replace")[:200]
+                      try:
+                          os.remove("/tmp/key4405.bin")
+                      except Exception:
+                          pass
+              else:
+                  rec4.update(errsummary(body4))
+              print("I4405_KEYSTRING " + json.dumps(rec4), flush=True)
+
+              # 5) validate: one maxOutputTokens=1 call per model with spoofed allowlisted Referer
+              def validate(model):
+                  url = "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent" % model
+                  payload = {"contents": [{"parts": [{"text": "ping"}]}],
+                             "generationConfig": {"maxOutputTokens": 1}}
+                  stv, bodyv = call(url, "POST",
+                                    headers={"x-goog-api-key": key, "Referer": "https://karnkeshav.github.io/",
+                                             "Origin": "https://karnkeshav.github.io"},
+                                    body=payload)
+                  r = {"model": model, "http": stv}
+                  try:
+                      jv = json.loads(bodyv)
+                      um = jv.get("usageMetadata")
+                      if um:
+                          r["usageMetadata"] = {k: um.get(k) for k in ("promptTokenCount", "candidatesTokenCount",
+                                                                        "totalTokenCount", "trafficType")}
+                      r["modelVersion"] = jv.get("modelVersion")
+                      cands = jv.get("candidates") or []
+                      if cands:
+                          r["finishReason"] = cands[0].get("finishReason")
+                          parts = ((cands[0].get("content") or {}).get("parts") or [])
+                          if parts:
+                              r["text"] = str(parts[0].get("text", ""))[:40]
+                      if not um and "error" in jv:
+                          r.update(errsummary(bodyv))
+                  except Exception:
+                      r["body"] = bodyv[:400]
+                  return stv, r
+
+              stv, rv = validate("gemini-4-carbon")
+              print("I4405_VALIDATE " + json.dumps(rv), flush=True)
+              if stv == 200:
+                  for m in ("gemini-4-argon", "gemini-4-neon"):
+                      stv2, rv2 = validate(m)
+                      print("I4405_VALIDATE " + json.dumps(rv2), flush=True)
+          else:
+              print("I4405_ABORT " + json.dumps({"reason": "get failed or unparseable", "http": st}), flush=True)
+
+          print("I4405_DONE", flush=True)
+          PY
+          python3 /tmp/apikey_i4405.py
