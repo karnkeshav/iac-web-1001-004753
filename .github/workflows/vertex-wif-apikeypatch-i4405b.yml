@@ -1,0 +1,110 @@
+name: vertex-wif-apikeypatch-i4405b
+on:
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  apikeypatch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Auth with Workload Identity Federation
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/927904856008/locations/global/workloadIdentityPools/github-pool/providers/github-oidc
+          service_account: vertex-audit-reader@gen-lang-client-0290394116.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/cloud-platform
+      - name: patch apikeys restrictions.apiTargets to add generativelanguage
+        env:
+          TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          cat > /tmp/apikeypatch_i4405b.py <<'PY'
+
+          import json, os, hashlib, urllib.request, urllib.error
+
+          TOKEN = os.environ.get("TOKEN", "")
+          KEYNAME = "projects/1092763922163/locations/global/keys/a8842560-0379-4a3c-a304-a6e2421e7278"
+          TARGET = "generativelanguage.googleapis.com"
+          BASE = "https://apikeys.googleapis.com/v2/" + KEYNAME
+
+
+          def call(url, method="GET", headers=None, body=None, timeout=60):
+              h = dict(headers or {})
+              data = None
+              if body is not None:
+                  h["Content-Type"] = "application/json"
+                  data = json.dumps(body).encode()
+              try:
+                  r = urllib.request.urlopen(urllib.request.Request(url, headers=h, method=method, data=data), timeout=timeout)
+                  return r.status, r.read().decode("utf-8", "replace")
+              except urllib.error.HTTPError as e:
+                  try:
+                      b = e.read().decode("utf-8", "replace")
+                  except Exception:
+                      b = ""
+                  return e.code, b
+              except Exception as e:
+                  return 0, str(e)[:400]
+
+
+          H = {"Authorization": "Bearer " + TOKEN}
+
+          st, body = call(BASE, headers=H)
+          j = json.loads(body)
+          r = j.get("restrictions") or {}
+          targets = r.get("apiTargets") or []
+          svcs = [t.get("service") for t in targets if isinstance(t, dict)]
+          print("I4405B_GET1 " + json.dumps({"http": st, "n": len(targets), "has_gemini": TARGET in svcs,
+                "browserKeyRestrictions": r.get("browserKeyRestrictions"),
+                "serverKeyRestrictions": r.get("serverKeyRestrictions"),
+                "restriction_keys": list(r.keys()), "etag": j.get("etag")}), flush=True)
+
+          if st == 200 and TARGET not in svcs:
+              new_targets = targets + [{"service": TARGET}]
+              st2, body2 = call(BASE + "?updateMask=restrictions.apiTargets", "PATCH", headers=H,
+                                body={"restrictions": {"apiTargets": new_targets}})
+              prec = {"step": "patch", "http": st2, "sent_n": len(new_targets)}
+              if st2 == 200:
+                  try:
+                      j2 = json.loads(body2)
+                      r2 = j2.get("restrictions") or {}
+                      s2 = [t.get("service") for t in (r2.get("apiTargets") or []) if isinstance(t, dict)]
+                      prec["resp_n"] = len(s2)
+                      prec["resp_has_gemini"] = TARGET in s2
+                      prec["resp_browserKeyRestrictions"] = r2.get("browserKeyRestrictions")
+                  except Exception:
+                      prec["body"] = body2[:400]
+              else:
+                  prec["body"] = body2[:800]
+              print("I4405B_PATCH " + json.dumps(prec), flush=True)
+          else:
+              print("I4405B_PATCH " + json.dumps({"step": "patch", "skipped": "already present or get failed", "http": st}), flush=True)
+
+          st3, body3 = call(BASE, headers=H)
+          try:
+              j3 = json.loads(body3)
+              r3 = j3.get("restrictions") or {}
+              s3 = [t.get("service") for t in (r3.get("apiTargets") or []) if isinstance(t, dict)]
+              print("I4405B_GET2 " + json.dumps({"http": st3, "n": len(s3), "has_gemini": TARGET in s3,
+                    "browserKeyRestrictions": r3.get("browserKeyRestrictions")}), flush=True)
+          except Exception:
+              print("I4405B_GET2 " + json.dumps({"http": st3, "body": body3[:400]}), flush=True)
+
+          st4, body4 = call(BASE + "/keyString", headers=H)
+          rec4 = {"http": st4}
+          if st4 == 200:
+              try:
+                  key = json.loads(body4).get("keyString")
+                  rec4["len"] = len(key)
+                  rec4["prefix"] = key[:4]
+                  rec4["sha8"] = hashlib.sha256(key.encode()).hexdigest()[:8]
+              except Exception as e:
+                  rec4["err"] = str(e)[:200]
+          else:
+              rec4["body"] = body4[:400]
+          print("I4405B_KEYSTRING " + json.dumps(rec4), flush=True)
+          print("I4405B_DONE", flush=True)
+          PY
+          python3 /tmp/apikeypatch_i4405b.py
